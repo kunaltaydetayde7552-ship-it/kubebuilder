@@ -17,10 +17,12 @@ limitations under the License.
 package scaffolds
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	log "log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -28,7 +30,6 @@ import (
 
 	"sigs.k8s.io/kubebuilder/v4/pkg/config"
 	"sigs.k8s.io/kubebuilder/v4/pkg/machinery"
-	"sigs.k8s.io/kubebuilder/v4/pkg/plugin/util"
 	"sigs.k8s.io/kubebuilder/v4/pkg/plugins"
 	kustomizecommonv2 "sigs.k8s.io/kubebuilder/v4/pkg/plugins/common/kustomize/v2/scaffolds"
 	"sigs.k8s.io/kubebuilder/v4/pkg/plugins/golang/v4/scaffolds/internal/templates/hack"
@@ -264,30 +265,88 @@ func (s *editScaffolder) updateMakefileHeaderFile(boilerplatePath string) {
 	}
 }
 
-// makefileControllerGenPrefix matches a recipe line up to a generator argument of its
+// makefileControllerGenPrefix matches a logical recipe line up to a generator argument of its
 // controller-gen command: the commands before it, the make prefixes (@, -, +), the
 // environment assignments, the controller-gen binary and the arguments before the generator.
 // Arguments never cross a shell separator or a comment, so other commands on the line are not
 // matched. Lines ending with a backslash continue the command.
-const makefileControllerGenPrefix = `(?m)(^\t[ \t]*(?:[^#\n]*?(?:&&|\|\|?|;)[ \t]*)?[@+-]*(?:[^\s=#]+=\S*[ \t]+)*` +
-	`["']?(?:\$\(CONTROLLER_GEN\)|\$\{CONTROLLER_GEN\}|\S*controller-gen)["']?` +
-	`(?:` + makefileArgSeparator + `[^\s&|;#]+)*?` + makefileArgSeparator + `)`
+const makefileControllerGenPrefix = `(^\t[ \t]*(?:` + makefileShellText +
+	`(?:&&|\|\|?|;)(?:` + makefileArgSeparator + `)?)*?[@+-]*` +
+	`(?:[a-zA-Z_][a-zA-Z0-9_]*=` + makefileShellWord + `*` + makefileArgSeparator + `)*` +
+	`["']?(?:\$\(CONTROLLER_GEN\)|\$\{CONTROLLER_GEN\}|(?:[^\s&|;#'"]*[/\\])?controller-gen)["']?` +
+	`(?:` + makefileArgSeparator + makefileShellWord + `+)*?` + makefileArgSeparator + `)`
+
+// Match quoted strings and escaped characters as units so that a separator or
+// comment inside a shell word cannot start another command.
+const (
+	makefileShellQuoted = `(?:'[^']*'|"[^"\\]*(?:\\(?:\r?\n|[^\n])[^"\\]*)*"|\\(?:\r?\n|[^\n]))`
+	makefileShellText   = `(?:[^\n&|;#'"\\]|` + makefileShellQuoted + `)*`
+	makefileShellWord   = `(?:[^\s&|;#'"\\]|` + makefileShellQuoted + `)`
+)
 
 // makefileArgSeparator matches the blanks between two arguments, including a line continuation.
 const makefileArgSeparator = `(?:[ \t]|\\\r?\n)+`
 
 // makefileArgEnd matches what ends a generator argument: a blank, the end of the line or a
 // shell separator (;, &&, || or |) written right after it, which the replacement keeps.
-const makefileArgEnd = `([ \t;&|]|$)`
+const makefileArgEnd = `([ \t;&|]|\r?$)`
+
+const makefileObjectGenerator = "object"
 
 // makefileHeaderFileGenerators are the controller-gen generators that read the boilerplate file.
-var makefileHeaderFileGenerators = []string{"object", makefileApplyConfigurationMarker}
+var makefileHeaderFileGenerators = []string{makefileObjectGenerator, makefileApplyConfigurationMarker}
+
+// makefileYearDefinition is used by controller-gen's object generator when the
+// default boilerplate header is enabled. Legacy projects may not have this
+// definition even though their Makefile now needs $(YEAR).
+const makefileYearDefinition = "YEAR ?= $(shell date +%Y)"
+
+var makefileYearDefinitionPattern = regexp.MustCompile(
+	`^ *(?:(?:export|override|private)[ \t]+)*YEAR[ \t]*(?:[?+!]|:{1,3})?=`,
+)
+
+var (
+	makefileDefinePattern = regexp.MustCompile(`^(?:(?:export|override|private)[ \t]+)*define[ \t]+`)
+	makefileEndefPattern  = regexp.MustCompile(`^endef(?:[ \t]*(?:#.*)?)$`)
+)
+
+func hasMakefileYearDefinition(content []byte) bool {
+	defineDepth := 0
+	continued := false
+	for rawLine := range bytes.SplitSeq(content, []byte("\n")) {
+		line := bytes.TrimSuffix(rawLine, []byte("\r"))
+		isContinuation := continued
+		continued = bytes.HasSuffix(line, []byte("\\"))
+		if isContinuation || bytes.HasPrefix(line, []byte("\t")) {
+			continue
+		}
+		directive := bytes.TrimSpace(line)
+		switch {
+		case makefileDefinePattern.Match(directive):
+			defineDepth++
+		case defineDepth > 0 && makefileEndefPattern.Match(directive):
+			defineDepth--
+		case defineDepth == 0 && makefileYearDefinitionPattern.Match(line):
+			return true
+		}
+	}
+	return false
+}
+
+// makefileDefaultHeader matches the standard boilerplate path in a controller-gen argument.
+// Makefiles scaffolded on Windows can contain escaped backslashes.
+var makefileDefaultHeader = `:headerFile=["']?` +
+	strings.ReplaceAll(regexp.QuoteMeta(filepath.ToSlash(hack.DefaultBoilerplatePath)), "/", `(?:/|\\{1,2})`) + `["']?`
+
+var makefileLegacyObjectHeader = regexp.MustCompile(
+	makefileControllerGenPrefix + `(` + makefileObjectGenerator + makefileDefaultHeader + `)` + makefileArgEnd,
+)
 
 // generatorWithHeaderFile returns the generator argument with headerFile set to
 // boilerplatePath, as in the scaffolded Makefile.
 func generatorWithHeaderFile(generator, boilerplatePath string) string {
 	arg := fmt.Sprintf("%s:headerFile=%q", generator, boilerplatePath)
-	if generator == "object" {
+	if generator == makefileObjectGenerator {
 		arg += ",year=$(YEAR)"
 	}
 	return arg
@@ -299,8 +358,8 @@ func generatorWithHeaderFile(generator, boilerplatePath string) string {
 // file loses its headerFile and the year, which is only used with the header.
 func makefileHeaderFileRewrite(generator, boilerplatePath string) (pattern, replacement string) {
 	if boilerplatePath == "" {
-		return makefileControllerGenPrefix + regexp.QuoteMeta(generator) + `:headerFile=["']?` +
-				regexp.QuoteMeta(hack.DefaultBoilerplatePath) + `["']?(?:,year=[^\s,;&|]+)?` + makefileArgEnd,
+		return makefileControllerGenPrefix + regexp.QuoteMeta(generator) + makefileDefaultHeader +
+				`(?:,year=[^\s,;&|]+)?` + makefileArgEnd,
 			"${1}" + generator + "${2}"
 	}
 	// $ is escaped because the replacement expands ${1} and ${2}.
@@ -315,31 +374,63 @@ func makefileHeaderFileRewrite(generator, boilerplatePath string) (pattern, repl
 // boilerplate file, while a custom headerFile is kept. A missing Makefile is not an error.
 // Returns true when the Makefile was changed.
 func setMakefileHeaderFile(makefilePath, boilerplatePath string) (bool, error) {
-	updated := false
+	content, err := os.ReadFile(makefilePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to read %q: %w", makefilePath, err)
+	}
+	original := content
+
+	needsYear := false
+	if boilerplatePath == hack.DefaultBoilerplatePath {
+		content, needsYear = rewriteMakefileLines(content, makefileLegacyObjectHeader, "${1}${2},year=$$(YEAR)${3}")
+	}
 	for _, generator := range makefileHeaderFileGenerators {
 		pattern, replacement := makefileHeaderFileRewrite(generator, boilerplatePath)
-		content, err := os.ReadFile(makefilePath)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, fmt.Errorf("failed to read %q: %w", makefilePath, err)
-		}
-		// Each match starts at the beginning of a recipe line and its prefix can span the
-		// commands before the generator, so one pass changes a single controller-gen command
-		// per line. Replace again until nothing matches to change every command on the line.
-		// Every pass changes one generator argument that the pattern no longer matches, so the
-		// loop ends. ReplaceRegexInFile fails when nothing matches, so the check comes first.
-		re := regexp.MustCompile(pattern)
-		for re.Match(content) {
-			if err = util.ReplaceRegexInFile(makefilePath, pattern, replacement); err != nil {
-				return updated, fmt.Errorf("failed to set the %s headerFile in %q: %w", generator, makefilePath, err)
-			}
-			updated = true
-			if content, err = os.ReadFile(makefilePath); err != nil {
-				return updated, fmt.Errorf("failed to read %q: %w", makefilePath, err)
-			}
+		var changed bool
+		content, changed = rewriteMakefileLines(content, regexp.MustCompile(pattern), replacement)
+		if changed && generator == makefileObjectGenerator && boilerplatePath != "" {
+			needsYear = true
 		}
 	}
-	return updated, nil
+	if needsYear && !hasMakefileYearDefinition(content) {
+		content = append([]byte(makefileYearDefinition+"\n"), content...)
+	}
+	if bytes.Equal(original, content) {
+		return false, nil
+	}
+	if err = os.WriteFile(makefilePath, content, 0o644); err != nil {
+		return false, fmt.Errorf("failed to update the headerFile in %q: %w", makefilePath, err)
+	}
+	return true, nil
+}
+
+// rewriteMakefileLines anchors each match at the beginning of a logical line.
+// A continued line cannot start a command unless the preceding text allows it.
+func rewriteMakefileLines(content []byte, pattern *regexp.Regexp, replacement string) ([]byte, bool) {
+	var updated bytes.Buffer
+	start, end := 0, 0
+	changed := false
+	for line := range bytes.SplitSeq(content, []byte("\n")) {
+		end += len(line)
+		if end < len(content) && bytes.HasSuffix(bytes.TrimSuffix(line, []byte("\r")), []byte("\\")) {
+			end++
+			continue
+		}
+		logicalLine := content[start:end]
+		// Each pass changes at most one command because the pattern is anchored.
+		for pattern.Match(logicalLine) {
+			logicalLine = pattern.ReplaceAll(logicalLine, []byte(replacement))
+			changed = true
+		}
+		updated.Write(logicalLine)
+		if end < len(content) {
+			updated.WriteByte('\n')
+		}
+		end++
+		start = end
+	}
+	return updated.Bytes(), changed
 }

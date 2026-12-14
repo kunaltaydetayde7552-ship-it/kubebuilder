@@ -21,6 +21,8 @@ package scaffolds
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -40,6 +42,7 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 `
 			generateWithoutHeader = `	"$(CONTROLLER_GEN)" object paths="./..."
 `
+			defaultYear = "YEAR ?= $(shell date +%Y)\n"
 		)
 
 		var makefilePath string
@@ -47,6 +50,10 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 		BeforeEach(func() {
 			makefilePath = filepath.Join(GinkgoT().TempDir(), "Makefile")
 		})
+
+		withNativeHeaderPath := func(content string) string {
+			return strings.ReplaceAll(content, `"hack/boilerplate.go.txt"`, strconv.Quote(hack.DefaultBoilerplatePath))
+		}
 
 		// rewrite writes content to the Makefile, sets its headerFile and returns the result.
 		rewrite := func(content, boilerplatePath string) string {
@@ -72,21 +79,21 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 			content := "manifests: controller-gen\n" + manifestsWithoutHeader +
 				"generate: controller-gen\n" + generateWithoutHeader
 
-			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(
-				"manifests: controller-gen\n" + manifestsWithHeader +
-					"generate: controller-gen\n" + generateWithHeader))
+			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(withNativeHeaderPath(
+				defaultYear + "manifests: controller-gen\n" + manifestsWithHeader +
+					"generate: controller-gen\n" + generateWithHeader)))
 		})
 
 		It("should match the generators of the scaffolded Makefile", func() {
-			Expect(generateWithHeader).To(ContainSubstring(
-				generatorWithHeaderFile("object", hack.DefaultBoilerplatePath)))
-			Expect(manifestsWithHeader).To(ContainSubstring(
+			Expect(withNativeHeaderPath(generateWithHeader)).To(ContainSubstring(
+				generatorWithHeaderFile(makefileObjectGenerator, hack.DefaultBoilerplatePath)))
+			Expect(withNativeHeaderPath(manifestsWithHeader)).To(ContainSubstring(
 				makefileManifestsGeneratorsWithSSA(hack.DefaultBoilerplatePath)))
 			Expect(manifestsWithoutHeader).To(ContainSubstring(makefileManifestsGeneratorsWithSSA("")))
 		})
 
 		It("should not change a Makefile that already matches", func() {
-			withHeader := "generate: controller-gen\n" + generateWithHeader + manifestsWithHeader
+			withHeader := defaultYear + "generate: controller-gen\n" + generateWithHeader + manifestsWithHeader
 			withoutHeader := "generate: controller-gen\n" + generateWithoutHeader + manifestsWithoutHeader
 
 			Expect(os.WriteFile(makefilePath, []byte(withHeader), 0o644)).To(Succeed())
@@ -107,6 +114,41 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 
 			Expect(rewrite(content, "")).To(Equal(`	$(CONTROLLER_GEN) object paths="./..."
 `))
+		})
+
+		const legacyGenerate = `	"$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt" paths="./..."
+`
+
+		It("should migrate a legacy object header and define YEAR once", func() {
+			content := "# " + generateWithHeader + "# " + defaultYear +
+				"generate: controller-gen\n"
+			want := defaultYear + content + generateWithHeader
+
+			Expect(rewrite(content+legacyGenerate, hack.DefaultBoilerplatePath)).To(Equal(want))
+			Expect(setMakefileHeaderFile(makefilePath, hack.DefaultBoilerplatePath)).To(BeFalse())
+			Expect(os.ReadFile(makefilePath)).To(Equal([]byte(want)))
+		})
+
+		It("should preserve explicit YEAR assignments and fixed generator years during legacy migration", func() {
+			const fixedYearGenerate = `	"$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt",year=2025 paths="./..."
+`
+			for _, definition := range []string{defaultYear, "YEAR := 2024\n", "override YEAR = 2024\n"} {
+				content := definition + "generate: controller-gen\n" + fixedYearGenerate
+
+				Expect(rewrite(content+legacyGenerate, hack.DefaultBoilerplatePath)).To(Equal(content + generateWithHeader))
+			}
+		})
+
+		It("should ignore YEAR assignments inside define bodies and continued comments", func() {
+			for _, definition := range []string{
+				"define sample\ndefine nested\n" + defaultYear + "endef\nendef\n",
+				"# This comment continues \\\n" + defaultYear,
+			} {
+				content := definition + "generate: controller-gen\n"
+
+				Expect(rewrite(content+legacyGenerate, hack.DefaultBoilerplatePath)).
+					To(Equal(defaultYear + content + generateWithHeader))
+			}
 		})
 
 		It("should remove headerFile with a fixed year", func() {
@@ -139,7 +181,7 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 			want := `	"$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt",year=$(YEAR) && cp object object.bak
 `
 
-			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(want))
+			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(defaultYear + withNativeHeaderPath(want)))
 			Expect(rewrite(want, "")).To(Equal(content))
 		})
 
@@ -149,7 +191,7 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 			want := `	cd api && GOFLAGS=-mod=mod bin/controller-gen object:headerFile="hack/boilerplate.go.txt",year=$(YEAR)
 `
 
-			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(want))
+			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(defaultYear + withNativeHeaderPath(want)))
 			Expect(rewrite(want, "")).To(Equal(content))
 		})
 
@@ -160,7 +202,7 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 				`$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt",year=$(YEAR) paths="./internal/..."
 `
 
-			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(want))
+			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(defaultYear + withNativeHeaderPath(want)))
 			Expect(rewrite(want, "")).To(Equal(content))
 		})
 
@@ -174,9 +216,9 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 `
 					Expect(rewrite(withHeaderFile, "")).To(Equal(content))
 				}
-				Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(
-					`	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt",year=$(YEAR)` + separator + ` echo done
-`))
+				want := `	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt",year=$(YEAR)` + separator + ` echo done
+`
+				Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(defaultYear + withNativeHeaderPath(want)))
 			}
 		})
 
@@ -188,19 +230,44 @@ var _ = Describe("Edit scaffolding of the license header", func() {
 		applyconfiguration:headerFile="hack/boilerplate.go.txt" paths="./..."
 `
 
-			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(want))
+			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(withNativeHeaderPath(want)))
 			Expect(rewrite(want, "")).To(Equal(content))
 		})
 
 		It("should only change controller-gen commands", func() {
-			content := `# "$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt",year=$(YEAR)
+			content := `# "$(CONTROLLER_GEN)" object:headerFile="hack/boilerplate.go.txt"
 	@echo object applyconfiguration
 	go run ./tools object:headerFile="hack/boilerplate.go.txt"
 	"$(CONTROLLER_GEN)" paths="./..." # object
+	@echo \
+	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt"
+	@echo \
+	$(CONTROLLER_GEN) object
+	@echo 'quoted separator \
+	; $(CONTROLLER_GEN) object paths=./...'
 `
 
 			Expect(rewrite(content, "")).To(Equal(content))
 			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(content))
+
+			command := "\tcd api && \\\n" + generateWithoutHeader
+			want := "\tcd api && \\\n" + generateWithHeader
+			Expect(rewrite(content+command, hack.DefaultBoilerplatePath)).To(Equal(defaultYear + content +
+				withNativeHeaderPath(want)))
+			Expect(rewrite(content+want, "")).To(Equal(content + command))
+		})
+
+		It("should only recognize unquoted and unescaped shell separators", func() {
+			content := "	@echo '; \"$(CONTROLLER_GEN)\" object:headerFile=\"hack/boilerplate.go.txt\"'\n" +
+				"	@echo \"; $(CONTROLLER_GEN) object\"\n" +
+				"	@echo \\; $(CONTROLLER_GEN) object\n" +
+				"	@echo '# ; $(CONTROLLER_GEN) object'; $(CONTROLLER_GEN) object\n"
+			want := strings.TrimSuffix(content, "object\n") +
+				generatorWithHeaderFile(makefileObjectGenerator, hack.DefaultBoilerplatePath) + "\n"
+
+			Expect(rewrite(content, "")).To(Equal(content))
+			Expect(rewrite(content, hack.DefaultBoilerplatePath)).To(Equal(defaultYear + want))
+			Expect(rewrite(want, "")).To(Equal(content))
 		})
 	})
 })

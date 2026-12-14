@@ -19,6 +19,8 @@ package v4
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -433,6 +435,7 @@ Custom License Header
 		Context("Makefile headerFile", func() {
 			//nolint:lll
 			const (
+				defaultYear        = "YEAR ?= $(shell date +%Y)\n"
 				makefileWithHeader = `manifests: controller-gen
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd webhook applyconfiguration:headerFile="hack/boilerplate.go.txt" paths="./..." output:crd:artifacts:config=config/crd/bases
 
@@ -447,7 +450,7 @@ generate: controller-gen
 `
 			)
 
-			var makefilePath, boilerplatePath string
+			var makefilePath, boilerplatePath, makefileWithNativeHeader string
 
 			BeforeEach(func() {
 				// The Makefile is updated with pluginutil, which works on the
@@ -461,6 +464,8 @@ generate: controller-gen
 
 				makefilePath = filepath.Join(tmpDir, "Makefile")
 				boilerplatePath = filepath.Join(tmpDir, "hack", "boilerplate.go.txt")
+				makefileWithNativeHeader = strings.ReplaceAll(
+					makefileWithHeader, `"hack/boilerplate.go.txt"`, strconv.Quote(filepath.Join("hack", "boilerplate.go.txt")))
 			})
 
 			It("should remove headerFile from the Makefile when running edit with license none", func() {
@@ -492,7 +497,29 @@ generate: controller-gen
 				Expect(err).NotTo(HaveOccurred())
 				content, err := os.ReadFile(makefilePath)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(string(content)).To(Equal(makefileWithHeader))
+				Expect(string(content)).To(Equal(defaultYear + makefileWithNativeHeader))
+			})
+
+			It("should define YEAR once when restoring an Apache license to a legacy project", func() {
+				legacyMakefile := strings.ReplaceAll(makefileWithHeader, ",year=$(YEAR)", "")
+				yearLookalikes := "# " + defaultYear + "example:\n\tYEAR=2024 echo shell assignment\n"
+				Expect(os.MkdirAll(filepath.Dir(boilerplatePath), 0o755)).To(Succeed())
+				Expect(os.WriteFile(boilerplatePath, []byte("/*\nOld License\n*/"), 0o644)).To(Succeed())
+				Expect(os.WriteFile(makefilePath, []byte(legacyMakefile+yearLookalikes), 0o644)).To(Succeed())
+
+				testCfg := cfgv3.New()
+				removeLicense := scaffolds.NewEditScaffolder(testCfg, false, false, false, "none", "", "")
+				removeLicense.InjectFS(fs)
+				Expect(removeLicense.Scaffold()).To(Succeed())
+				Expect(os.ReadFile(makefilePath)).To(Equal([]byte(makefileWithoutHeader + yearLookalikes)))
+
+				for range 2 {
+					restoreLicense := scaffolds.NewEditScaffolder(testCfg, false, false, false, "apache2", "New Owner", "")
+					restoreLicense.InjectFS(fs)
+					Expect(restoreLicense.Scaffold()).To(Succeed())
+					Expect(os.ReadFile(makefilePath)).To(
+						Equal([]byte(defaultYear + makefileWithNativeHeader + yearLookalikes)))
+				}
 			})
 
 			It("should add headerFile to the Makefile when running edit with a license file", func() {
@@ -507,7 +534,7 @@ generate: controller-gen
 
 				content, err := os.ReadFile(makefilePath)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(string(content)).To(Equal(makefileWithHeader))
+				Expect(string(content)).To(Equal(defaultYear + makefileWithNativeHeader))
 			})
 
 			It("should not change the Makefile when no license flag is set", func() {
