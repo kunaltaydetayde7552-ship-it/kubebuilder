@@ -18,6 +18,74 @@ When you run `make manifests`, you should see CRDs generated under the
 other artifacts as well -- see the [marker reference docs][marker-ref] for
 more details.
 
+## Checking generated CRDs for breaking changes
+
+The generated YAML can be checked against the CRD from a published release
+before a change is reviewed.  This is an opt-in, offline check; it does not
+change Kubebuilder's generation rules or require a Kubernetes cluster.  The
+check complements conversion and upgrade tests, but does not replace them.
+
+Install a pinned version of [`crdify`][crdify] so that the result is
+reproducible:
+
+```shell
+go install sigs.k8s.io/crdify@v0.6.0
+```
+
+After running `make manifests`, select the same CRD path in the release tag
+and in the working tree.  Fail explicitly when the release does not contain
+the baseline, instead of silently treating a missing file as compatible:
+
+```shell
+release=v4.4.0
+crd=config/crd/bases/cache.example.com_memcacheds.yaml
+baseline=$(mktemp)
+candidate=$(mktemp)
+
+if ! git cat-file -e "$release:$crd"; then
+  echo "No CRD baseline at $release:$crd; choose a release artifact or review this case explicitly." >&2
+  exit 1
+fi
+if [ ! -f "$crd" ]; then
+  echo "The CRD was removed from the candidate; record that removal as intentional before continuing." >&2
+  exit 1
+fi
+
+git show "$release:$crd" > "$baseline"
+cp "$crd" "$candidate"
+crdify "file://$baseline" "file://$candidate"
+```
+
+If the project intentionally removes a CRD, keep that decision explicit in
+review and use the release artifact only for the remaining CRDs.  Do not
+replace a missing baseline with an empty file: that would hide a breaking
+change.
+
+For a small fixture-only check, an additive change should pass while an
+incompatible change should be reported.  For example, start with an enum
+containing `Ready` and `Failed` in `old.yaml`:
+
+```yaml
+spec:
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            properties:
+              phase:
+                type: string
+                enum: [Ready, Failed]
+```
+
+Add `Unknown` to make `new-additive.yaml`; `crdify
+file://old.yaml file://new-additive.yaml` should report no incompatible
+change.  Remove `Failed` to make `new-breaking.yaml`; the same command must
+report the removed enum value as incompatible.  Keep these fixtures beside
+the opt-in CI job, or run the command locally, and pin the `crdify` revision
+used by that job.
+
 ## Validation
 
 CRDs support [declarative validation][kube-validation] using an [OpenAPI
@@ -219,3 +287,5 @@ $ controller-gen -hhh
 [crd-markers]: ./markers/crd.md "CRD Generation"
 
 [controller-tools]: https://sigs.k8s.io/controller-tools "Controller Tools"
+
+[crdify]: https://github.com/kubernetes-sigs/crdify "CRD compatibility checker"
